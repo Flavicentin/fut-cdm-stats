@@ -1,6 +1,17 @@
 -- Rollback do Cartola do CCDM. NÃO EXECUTAR sem pedido do João: apaga todos os dados do Cartola.
 -- O arquivo cresce a cada tarefa (funções das migrações seguintes entram no topo, antes das tabelas).
 
+-- Migração cartola_rodadas (primeiro o trigger, para o fut voltar a rodar sem o Cartola)
+drop trigger if exists cartola_acompanha_partida on public.partidas;
+drop function if exists public.cartola_ao_mudar_partida();
+drop function if exists public.salvar_escalacao(text[], text, text, text);
+drop function if exists public.cartola_cancelar_rodada(bigint);
+drop function if exists public.cartola_encerrar_rodada(bigint);
+drop function if exists public.cartola_fechar_rodada(bigint);
+drop function if exists public.cartola_abrir_rodada(bigint);
+drop function if exists public.cartola_escalar_robos(bigint);
+drop function if exists public.cartola_calcular_mito(jsonb, jsonb, numeric);
+
 -- Migração cartola_apuracao (os ajustes de cartola_scouts/cartola_config somem com as tabelas abaixo)
 drop function if exists public.cartola_gerar_precos_iniciais(text, text);
 drop function if exists public.cartola_variacao(numeric, numeric);
