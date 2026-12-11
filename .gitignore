@@ -19,3 +19,6 @@ desktop.ini
 .env
 .env.*
 .vercel
+
+# Fixture local do Cartola (só para desenvolvimento, fica fora do repositório)
+site/dev/

@@ -39,6 +39,21 @@ declare
   v_soma numeric;
   v_patr numeric;
   v_preco_f1 numeric;
+  -- Task 4
+  v_erros1 int;
+  v_pe bigint;
+  v_pf bigint;
+  v_pg bigint;
+  v_ph bigint;
+  v_rod_e bigint;
+  v_rod_f bigint;
+  v_rod_g bigint;
+  v_rod_h bigint;
+  v_ids text[];
+  v_painel jsonb;
+  v_parc jsonb;
+  v_parc_vivo jsonb;
+  v_fix jsonb;
 begin
   insert into auth.users (instance_id, id, aud, role, email, raw_user_meta_data, created_at, updated_at)
   values ('00000000-0000-0000-0000-000000000000', v_beta, 'authenticated', 'authenticated', 'fantasma.beta@teste.invalid', '{}', now(), now()),
@@ -572,7 +587,201 @@ begin
   end;
   execute 'reset role';
 
+  -- ===== RPCs de leitura (Task 4) =====
+  -- A rodada 4 ficou "fechada" de propósito (falha_nao_quebra_fut). Aqui ela é reprocessada, como num reparo
+  -- manual, para a temporada 0001-teste ficar com as rodadas resolvidas em ordem (e a fixture sair limpa).
+  perform public.cartola_encerrar_rodada(v_rod_d);
+  v_erros1 := (select count(*) from public.cartola_erros);
+  perform set_config('request.jwt.claims', jsonb_build_object('sub', v_beta, 'email', 'fantasma.beta@teste.invalid', 'role', 'authenticated')::text, true);
+
+  -- parciais_ao_vivo: fut criado direto como aberto (rodada 5, fechada), times montados e 1 gol lançado
+  execute 'set local role authenticated';
+  insert into public.partidas (temporada_id, data) values ('0001-teste', '2026-12-29') returning id into v_pe;
+  insert into public.partida_jogadores (partida_id, jogador_id, time)
+  select v_pe, 'fantasma-' || i, (i + 1) / 2 from generate_series(1, 8) i;
+  insert into public.partida_eventos (partida_id, jogador_id, tipo) values (v_pe, 'fantasma-1', 'gol');
+  execute 'reset role';
+  select id into v_rod_e from public.cartola_rodadas where partida_id = v_pe and status = 'fechada';
+  if v_rod_e is null then
+    raise exception 'FALHOU: parciais_ao_vivo (rodada não abriu, erros %)', (select jsonb_agg(mensagem) from public.cartola_erros);
+  end if;
+  execute 'set local role authenticated';
+  v_parc := public.cartola_parciais(v_rod_e);
+  execute 'reset role';
+  if v_parc ->> 'status' is distinct from 'fechada'
+     or coalesce((select (j ->> 'pontos')::numeric from jsonb_array_elements(v_parc -> 'jogadores') j where j ->> 'id' = 'fantasma-1'), 0) < 8
+     or jsonb_array_length(v_parc -> 'times') is distinct from 6
+     or (select count(*) from jsonb_array_elements(v_parc -> 'times') t where (t ->> 'eu')::boolean) <> 1 then
+    raise exception 'FALHOU: parciais_ao_vivo %', v_parc;
+  end if;
+  r := r || '{"parciais_ao_vivo":"ok"}';
+
+  -- mais lances (a fixture de desenvolvimento guarda esta parcial ao vivo) e o fut acaba
+  execute 'set local role authenticated';
+  insert into public.partida_eventos (partida_id, jogador_id, tipo) values
+    (v_pe, 'fantasma-2', 'assist'), (v_pe, 'fantasma-3', 'gol'), (v_pe, 'fantasma-4', 'assist'),
+    (v_pe, 'fantasma-5', 'gol'), (v_pe, 'fantasma-1', 'gol'), (v_pe, 'fantasma-6', 'assist');
+  v_parc_vivo := public.cartola_parciais(v_rod_e);
+  execute 'reset role';
+  drop table if exists pg_temp._tot;
+  drop table if exists pg_temp._premios;
+  execute 'set local role authenticated';
+  perform public.encerrar_partida(v_pe);
+  v_parc := public.cartola_parciais(v_rod_e);
+  execute 'reset role';
+  -- parciais_encerrada: depois de encerrar, lê o que foi gravado
+  if v_parc ->> 'status' is distinct from 'encerrada'
+     or jsonb_array_length(v_parc -> 'jogadores') is distinct from (select count(*)::int from public.cartola_pontuacoes where rodada_id = v_rod_e)
+     or jsonb_array_length(v_parc -> 'times') is distinct from 6
+     or (select (t ->> 'pontos')::numeric from jsonb_array_elements(v_parc -> 'times') t where (t ->> 'eu')::boolean)
+        is distinct from (select pontos from public.cartola_resultados where rodada_id = v_rod_e and time_id = v_tb) then
+    raise exception 'FALHOU: parciais_encerrada % (erros %)', v_parc, (select jsonb_agg(mensagem) from public.cartola_erros);
+  end if;
+  r := r || '{"parciais_encerrada":"ok"}';
+
+  -- direto_aberta_robos_pontuam: temporada nova cujo 1º fut nasce aberto e sem times. Os robôs (sem escalação
+  -- herdada) não escalaram ao fechar o mercado; ao encerrar, escalam com os sorteados e pontuam.
+  insert into public.temporadas (id, nome) values ('0002-teste', 'Temporada fantasma 3');
+  execute 'set local role authenticated';
+  insert into public.partidas (temporada_id, data) values ('0002-teste', '2026-12-30') returning id into v_ph;
+  insert into public.partida_jogadores (partida_id, jogador_id, time)
+  select v_ph, 'fantasma-' || i, (i + 1) / 2 from generate_series(1, 8) i;
+  insert into public.partida_eventos (partida_id, jogador_id, tipo) values (v_ph, 'fantasma-1', 'gol'), (v_ph, 'fantasma-3', 'assist');
+  execute 'reset role';
+  select id into v_rod_h from public.cartola_rodadas where partida_id = v_ph and status = 'fechada';
+  if v_rod_h is null or exists (select 1 from public.cartola_escalacoes where rodada_id = v_rod_h) then
+    raise exception 'FALHOU: direto_aberta_robos_pontuam (antes de encerrar: rodada=%, erros %)', v_rod_h, (select jsonb_agg(mensagem) from public.cartola_erros);
+  end if;
+  drop table if exists pg_temp._tot;
+  drop table if exists pg_temp._premios;
+  execute 'set local role authenticated';
+  perform public.encerrar_partida(v_ph);
+  execute 'reset role';
+  if (select status from public.cartola_rodadas where id = v_rod_h) is distinct from 'encerrada'
+     or (select count(*) from public.cartola_resultados res join public.cartola_times t on t.id = res.time_id
+          where res.rodada_id = v_rod_h and t.robo is not null) <> 5
+     or (select count(*) from public.cartola_escalacoes e join public.cartola_times t on t.id = e.time_id
+          where e.rodada_id = v_rod_h and t.robo is not null) <> 30 then
+    raise exception 'FALHOU: direto_aberta_robos_pontuam (erros %)', (select jsonb_agg(mensagem) from public.cartola_erros);
+  end if;
+  r := r || '{"direto_aberta_robos_pontuam":"ok"}';
+
+  -- duas_agendadas: com dois futs agendados, a escalação vai para o de data mais próxima, mesmo que o outro
+  -- tenha id maior (o de 02/01 é criado antes do de 09/01)
+  execute 'set local role authenticated';
+  insert into public.partidas (temporada_id, data, status) values ('0001-teste', '2027-01-02', 'agendada') returning id into v_pf;
+  insert into public.partidas (temporada_id, data, status) values ('0001-teste', '2027-01-09', 'agendada') returning id into v_pg;
+  insert into public.partida_jogadores (partida_id, jogador_id, time)
+  select p.id, 'fantasma-' || i, (i + 1) / 2 from generate_series(1, 8) i cross join (values (v_pf), (v_pg)) p(id);
+  execute 'reset role';
+  select id into v_rod_f from public.cartola_rodadas where partida_id = v_pf and status = 'aberta';
+  select id into v_rod_g from public.cartola_rodadas where partida_id = v_pg and status = 'aberta';
+  -- os 6 mais baratos: titulares os 5 primeiros (capitão o mais barato), reserva o 6º
+  select array_agg(x.j order by x.p, x.j) into v_ids
+    from (select 'fantasma-' || i as j, public.cartola_preco_atual('0001-teste', 'fantasma-' || i) as p from generate_series(1, 8) i) x;
+  execute 'set local role authenticated';
+  v_ret := public.salvar_escalacao(v_ids[1:5], v_ids[6], v_ids[1]);
+  execute 'reset role';
+  if v_rod_f is null or v_rod_g is null
+     or public.cartola_rodada_atual() is distinct from v_rod_f
+     or (select count(*) from public.cartola_escalacoes where rodada_id = v_rod_f and time_id = v_tb and jogador_id = any(v_ids[1:6])) <> 6
+     or (select jogador_id from public.cartola_escalacoes where rodada_id = v_rod_f and time_id = v_tb and capitao) is distinct from v_ids[1]
+     or (select jogador_id from public.cartola_escalacoes where rodada_id = v_rod_f and time_id = v_tb and papel = 'reserva') is distinct from v_ids[6]
+     -- o fut de 09/01 ficou com a escalação herdada da rodada 5
+     or (select count(*) from public.cartola_escalacoes g
+          where g.rodada_id = v_rod_g and g.time_id = v_tb
+            and exists (select 1 from public.cartola_escalacoes e where e.rodada_id = v_rod_e and e.time_id = v_tb
+                          and e.jogador_id = g.jogador_id and e.papel = g.papel and e.capitao = g.capitao)) <> 6 then
+    raise exception 'FALHOU: duas_agendadas (f=%, g=%, salvou %)', v_rod_f, v_rod_g, v_ret;
+  end if;
+  r := r || '{"duas_agendadas":"ok"}';
+
+  -- a reserva desmarcou: sai do sorteio do fut de 02/01 e aparece no mercado como "nulo"
+  execute 'set local role authenticated';
+  delete from public.partida_jogadores where partida_id = v_pf and jogador_id = v_ids[6];
+
+  -- painel_formato
+  v_painel := public.cartola_painel();
+  execute 'reset role';
+  if not (v_painel ? 'rodada' and v_painel ? 'mercado' and v_painel ? 'meu_time' and v_painel ? 'liga')
+     or v_painel ->> 'temporada' is distinct from '0001-teste'
+     or (v_painel -> 'rodada' ->> 'id')::bigint is distinct from v_rod_f
+     or v_painel -> 'rodada' ->> 'status' is distinct from 'aberta'
+     or jsonb_array_length(v_painel -> 'liga') is distinct from 6
+     or (select count(*) from jsonb_array_elements(v_painel -> 'liga') t where (t ->> 'eu')::boolean) <> 1
+     or (select (t ->> 'time_id')::bigint from jsonb_array_elements(v_painel -> 'liga') t where (t ->> 'eu')::boolean) is distinct from v_tb
+     or (v_painel -> 'meu_time' ->> 'id')::bigint is distinct from v_tb
+     or jsonb_array_length(v_painel -> 'meu_time' -> 'escalacao') is distinct from 6
+     or jsonb_array_length(v_painel -> 'mercado') is distinct from 8
+     or (select string_agg(m ->> 'id', ',') from jsonb_array_elements(v_painel -> 'mercado') m where m ->> 'status' = 'nulo') is distinct from v_ids[6]
+     or exists (select 1 from jsonb_array_elements(v_painel -> 'mercado') m
+                 where (m ->> 'mpv')::numeric is distinct from ceil(v_cfg_r * (m ->> 'preco')::numeric)) then
+    raise exception 'FALHOU: painel_formato %', v_painel;
+  end if;
+  r := r || '{"painel_formato":"ok"}';
+
+  -- rodada_mito: a rodada 1 encerrada tem o mito com 5 jogadores, e o meu total é o gravado
+  execute 'set local role authenticated';
+  v_ret := public.cartola_rodada(v_rod_a);
+  execute 'reset role';
+  if jsonb_array_length(v_ret -> 'mito' -> 'jogadores') is distinct from 5
+     or jsonb_array_length(v_ret -> 'meus') is distinct from 6
+     or (v_ret ->> 'total')::numeric is distinct from (select pontos from public.cartola_resultados where rodada_id = v_rod_a and time_id = v_tb) then
+    raise exception 'FALHOU: rodada_mito %', v_ret;
+  end if;
+  r := r || '{"rodada_mito":"ok"}';
+
+  -- leitura_auxiliares_bloqueadas: o beta não chama as auxiliares internas da leitura
+  execute 'set local role authenticated';
+  foreach f in array array['select public.cartola_rodada_atual()', 'select public.cartola_temporada_atual()'] loop
+    begin
+      execute f;
+      raise exception 'FALHOU: leitura_auxiliares_bloqueadas (%)', f;
+    exception
+      when insufficient_privilege then null;
+    end;
+  end loop;
+  execute 'reset role';
+  r := r || '{"leitura_auxiliares_bloqueadas":"ok"}';
+
+  -- adm_sem_beta: as cinco RPCs de leitura dão 42501 para o admin comum
+  perform set_config('request.jwt.claims', jsonb_build_object('sub', v_adm, 'email', 'fantasma.adm@teste.invalid', 'role', 'authenticated')::text, true);
+  execute 'set local role authenticated';
+  foreach f in array array['select public.cartola_painel()',
+                           format('select public.cartola_parciais(%s)', v_rod_a),
+                           format('select public.cartola_rodada(%s)', v_rod_a),
+                           'select public.cartola_atleta(''fantasma-1'')',
+                           'select public.cartola_rodadas_lista()'] loop
+    begin
+      execute f;
+      raise exception 'FALHOU: adm_sem_beta (%)', f;
+    exception
+      when insufficient_privilege then null;
+    end;
+  end loop;
+  execute 'reset role';
+  r := r || '{"adm_sem_beta":"ok"}';
+
+  -- leitura_sem_erros: nenhum trigger falhou no bloco da leitura
+  if (select count(*) from public.cartola_erros) <> v_erros1 then
+    raise exception 'FALHOU: leitura_sem_erros %', (select jsonb_agg(jsonb_build_object('partida', partida_id, 'etapa', etapa, 'msg', mensagem)) from public.cartola_erros);
+  end if;
+  r := r || '{"leitura_sem_erros":"ok"}';
+
   -- FIM DAS ASSERTIVAS (acrescente os blocos novos acima desta linha)
   execute 'reset role';
+  -- Fixture de desenvolvimento (site/dev/cartola-fixture.json): só quando quem roda pede, com
+  -- set_config('cartola.ensaio_fixture', 'on', true) antes do ensaio (o ensaio_migracao_leitura.sql faz isso).
+  -- Cenário: temporada 0001-teste com a rodada 5 encerrada e o fut de 02/01 agendado (mercado aberto, a reserva
+  -- do beta fora do sorteio); "parciais" é a foto ao vivo da rodada 5 tirada antes de encerrar.
+  if current_setting('cartola.ensaio_fixture', true) = 'on' then
+    perform set_config('request.jwt.claims', jsonb_build_object('sub', v_beta, 'email', 'fantasma.beta@teste.invalid', 'role', 'authenticated')::text, true);
+    execute 'set local role authenticated';
+    v_fix := jsonb_build_object('painel', public.cartola_painel(), 'parciais', v_parc_vivo,
+                                'rodada', public.cartola_rodada(v_rod_e), 'atleta', public.cartola_atleta('fantasma-1'),
+                                'rodadas', public.cartola_rodadas_lista());
+    execute 'reset role';
+    raise exception 'ENSAIO OK: % || FIXTURE: %', r, v_fix;
+  end if;
   raise exception 'ENSAIO OK: %', r;
 end $ensaio$;
