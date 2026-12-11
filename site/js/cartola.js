@@ -59,16 +59,130 @@ window.Cartola = (() => {
   }
 
   // ---------- Dados derivados ----------
-  const porId = () => Object.fromEntries((estado.painel?.mercado || []).map(j => [j.id, j]));
+  const porId = (p = estado.painel) => Object.fromEntries((p?.mercado || []).map(j => [j.id, j]));
+
+  // ---------- Escalação em edição (rascunho) ----------
+  // titulares tem sempre 5 vagas (null = vaga livre): vender alguém não faz os outros trocarem de lugar no campinho.
+  // Fica no sessionStorage até ser salvo, preso à rodada, ao time e à escalação salva de quando começou.
+  const VAGAS = 5;
+  const CHAVE_RASCUNHO = 'cartola-rascunho';
 
   function rascunhoDoPainel(p) {
-    const e = p.meu_time?.escalacao || [];
+    const e = p?.meu_time?.escalacao || [];
+    const titulares = e.filter(x => x.papel === 'titular').map(x => x.jogador_id).slice(0, VAGAS);
     return {
-      titulares: e.filter(x => x.papel === 'titular').map(x => x.jogador_id),
+      titulares: [...titulares, ...Array(VAGAS - titulares.length).fill(null)],
       reserva: e.find(x => x.papel === 'reserva')?.jogador_id || null,
       capitao: e.find(x => x.capitao)?.jogador_id || null,
-      nome: p.meu_time?.nome || '',
+      nome: p?.meu_time?.nome || '',
     };
+  }
+  // a ordem das vagas não importa para o servidor
+  const assinatura = r => JSON.stringify([r.titulares.filter(Boolean).sort(), r.reserva || null, r.capitao || null]);
+  const alterado = () => !!estado.rascunho && assinatura(estado.rascunho) !== assinatura(rascunhoDoPainel(estado.painel));
+
+  function limparRascunho() {
+    try { sessionStorage.removeItem(CHAVE_RASCUNHO); } catch (e) { /* sem storage */ }
+  }
+
+  function guardarRascunho() {
+    const p = estado.painel;
+    if (!alterado()) return limparRascunho();
+    try {
+      sessionStorage.setItem(CHAVE_RASCUNHO, JSON.stringify({
+        rodada: p.rodada?.id ?? null, time: p.meu_time?.id ?? null, base: assinatura(rascunhoDoPainel(p)), rascunho: estado.rascunho,
+      }));
+    } catch (e) { /* sem storage (aba anônima, cota cheia): o rascunho vive só na memória */ }
+  }
+
+  function restaurarRascunho(p) {
+    const base = rascunhoDoPainel(p);
+    let salvo = null;
+    try { salvo = JSON.parse(sessionStorage.getItem(CHAVE_RASCUNHO) || 'null'); } catch (e) { /* sem storage ou JSON quebrado */ }
+    if (!salvo) return base;
+    const vale = p.rodada?.status === 'aberta' && salvo.rodada === p.rodada.id
+      && salvo.time === (p.meu_time?.id ?? null) && salvo.base === assinatura(base);
+    if (!vale) { limparRascunho(); return base; }
+    // só aceita ids que ainda estão no mercado, sem repetir
+    const m = porId(p), vistos = new Set(), s = salvo.rascunho || {};
+    const aceita = id => typeof id === 'string' && !!m[id] && !vistos.has(id) && !!vistos.add(id);
+    const titulares = Array.from({ length: VAGAS }, (_, i) => (aceita(s.titulares?.[i]) ? s.titulares[i] : null));
+    const reserva = aceita(s.reserva) ? s.reserva : null;
+    const capitao = titulares.includes(s.capitao) ? s.capitao : null;
+    return { titulares, reserva, capitao, nome: base.nome };
+  }
+
+  const centavos = v => Math.round(v * 100) / 100;
+  const idsDoRascunho = (r = estado.rascunho) => [...r.titulares.filter(Boolean), ...(r.reserva ? [r.reserva] : [])];
+
+  function contas(r = estado.rascunho) {
+    const m = porId();
+    const patrimonio = estado.painel?.meu_time?.patrimonio ?? 100;
+    const custo = centavos(idsDoRascunho(r).reduce((t, id) => t + (m[id]?.preco ?? 0), 0));
+    return { patrimonio, custo, saldo: centavos(patrimonio - custo) };
+  }
+
+  // Mesmas regras do salvar_escalacao, na ordem em que o cartoleiro resolve; msg = o que falta
+  function validar(r = estado.rascunho) {
+    const m = porId();
+    const c = contas(r);
+    const titulares = r.titulares.filter(Boolean);
+    const nulos = idsDoRascunho(r).filter(id => m[id]?.status !== 'provavel');
+    const faltam = VAGAS - titulares.length;
+    let msg = null;
+    if (statusMercado().chave !== 'aberto') msg = 'Mercado fechado';
+    else if (nulos.length === 1) msg = `${m[nulos[0]]?.nome || nulos[0]} não vai jogar: venda e escale outro`;
+    else if (nulos.length) msg = `${nulos.length} jogadores não vão jogar: venda e escale outros`;
+    else if (faltam) msg = faltam === 1 ? 'Falta 1 titular' : `Faltam ${faltam} titulares`;
+    else if (!r.reserva) msg = 'Falta a reserva de luxo';
+    else if (!r.capitao || !titulares.includes(r.capitao)) msg = 'Toque num titular para escolher o capitão';
+    else if (c.saldo < 0) msg = `Faltam ${fmtC(-c.saldo)}: troque alguém por um mais barato`;
+    return { ...c, ok: !msg, msg };
+  }
+
+  // Por que dá (ou não dá) para comprar: {ok, rotulo, dica, destino}
+  function podeComprar(j) {
+    const r = estado.rascunho;
+    if (idsDoRascunho().includes(j.id)) return { ok: false, rotulo: 'No time ✓' };
+    if (j.status !== 'provavel') return { ok: false, rotulo: 'Fora do fut' };
+    const vaga = r.titulares.includes(null);
+    if (!vaga && r.reserva) return { ok: false, rotulo: 'Time cheio' };
+    const falta = centavos(j.preco - contas().saldo);
+    if (falta > 0) return { ok: false, rotulo: 'Comprar', dica: `Faltam ${fmtC(falta)}` };
+    return { ok: true, rotulo: 'Comprar', destino: vaga ? 'titular' : 'reserva' };
+  }
+
+  function alterouRascunho() {
+    guardarRascunho();
+    if (estado.aba) mostrar(estado.aba);
+  }
+
+  function comprar(id) {
+    const j = porId()[id];
+    if (!j || statusMercado().chave !== 'aberto') return;
+    const pode = podeComprar(j);
+    if (!pode.ok) return;
+    const r = estado.rascunho;
+    if (pode.destino === 'titular') r.titulares[r.titulares.indexOf(null)] = id;
+    else r.reserva = id;
+    alterouRascunho();
+    const completo = !r.titulares.includes(null) && r.reserva;
+    toast(`${j.nome} ${pode.destino === 'titular' ? 'entrou como titular' : 'é a sua reserva de luxo'}${
+      completo && !r.capitao ? ' · agora escolha o capitão no Meu time' : ''}`);
+  }
+
+  function vender(id) {
+    const r = estado.rascunho;
+    r.titulares = r.titulares.map(x => (x === id ? null : x));
+    if (r.reserva === id) r.reserva = null;
+    if (r.capitao === id) r.capitao = null;
+    alterouRascunho();
+  }
+
+  function tornarCapitao(id) {
+    if (!estado.rascunho.titulares.includes(id)) return;
+    estado.rascunho.capitao = id;
+    alterouRascunho();
   }
 
   // Situação da escalação salva, para o atalho da tela inicial
@@ -95,7 +209,7 @@ window.Cartola = (() => {
   function ligaOrdenada(campo = 'pontos_temporada') {
     const v = t => t[campo] ?? 0;
     const lista = [...(estado.painel?.liga || [])].sort((a, b) =>
-      v(b) - v(a) || (b.patrimonio ?? 0) - (a.patrimonio ?? 0) || (b.eu === true) - (a.eu === true) || a.nome.localeCompare(b.nome, 'pt-BR'));
+      v(b) - v(a) || (b.patrimonio ?? 0) - (a.patrimonio ?? 0) || (b.eu === true) - (a.eu === true) || (a.nome || '').localeCompare(b.nome || '', 'pt-BR'));
     let pos = 0;
     return lista.map((t, i) => {
       if (!i || v(lista[i - 1]) !== v(t)) pos = i + 1;
@@ -236,7 +350,331 @@ window.Cartola = (() => {
     requestAnimationFrame(passo);
   }
 
-  // ---------- Abas ainda em construção (Tasks 6 e 7) ----------
+  // ---------- Peças comuns do time e do mercado ----------
+  const nomesTimes = () => estado.painel?.rodada?.times_nomes || [];
+  // chip do time sorteado, com a cor do time no fut (mesmas cores do admin: --time-0..3)
+  function chipTime(j) {
+    const t = Number(j.time);
+    if (!(t >= 1 && t <= 4)) return '<span class="c-chip-time fora">Fora do fut</span>';
+    return `<span class="c-chip-time pt-cor-${t - 1}">${esc(nomesTimes()[t - 1] || `Time ${t}`)}</span>`;
+  }
+  const statusHtml = j => (j.status === 'provavel'
+    ? '<span class="c-status ok" title="Provável: sorteado para o fut">✓<span class="c-sr"> Provável</span></span>'
+    : '<span class="c-status nulo" title="Nulo: fora do sorteio">✗<span class="c-sr"> Nulo</span></span>');
+  const classeVar = v => (v > 0 ? 'sobe' : v < 0 ? 'desce' : 'igual');
+  const fmtPct = v => `${nfPts.format(Math.round(v ?? 0))}%`;
+
+  function numerosHtml(j, cls = 'c-nums') {
+    return `
+      <dl class="${cls}">
+        <div><dt>Média</dt><dd class="num">${fmtPts(j.media)}</dd></div>
+        <div><dt>Último</dt><dd class="num">${fmtPts(j.ultimo)}</dd></div>
+        <div><dt title="Mínimo para valorizar">MPV</dt><dd class="num">${fmtPts(j.mpv)}</dd></div>
+        <div><dt>Escalado</dt><dd class="num">${fmtPct(j.escalados_pct)}</dd></div>
+      </dl>`;
+  }
+
+  const mercadoAberto = () => statusMercado().chave === 'aberto';
+
+  // ---------- Meu time (campinho) ----------
+  // vagas em arco 2-1-2, em % do gramado (x, y do topo da foto)
+  const POSICOES = [[24, 9], [76, 9], [50, 36], [19, 63], [81, 63]];
+  let salvando = false;
+
+  function vagaJogador(j, { capitao = false, banco = false, pos = '' } = {}) {
+    const nulo = j.status !== 'provavel';
+    const rotulo = `${j.nome}, ${fmtC(j.preco)}${capitao ? ', capitão' : ''}${nulo ? ', não vai jogar' : ''}${banco ? ', reserva de luxo' : ''}`;
+    return `
+      <button class="c-vaga${banco ? ' c-vaga-banco' : ''}${nulo ? ' nulo' : ''}${capitao ? ' capitao' : ''}" type="button"
+        ${pos} data-jogador="${esc(j.id)}" aria-label="${esc(rotulo)}">
+        <span class="c-vaga-foto">
+          ${fotoHtml(j, 'c-foto c-foto-g')}
+          ${capitao ? '<b class="c-cap" aria-hidden="true">C</b>' : ''}
+          ${nulo ? '<span class="c-selo-nulo" aria-hidden="true">✗ não vai</span>' : ''}
+        </span>
+        <span class="c-vaga-nome">${esc(j.nome)}</span>
+        <span class="c-vaga-preco num">${esc(fmtC(j.preco))}</span>
+      </button>`;
+  }
+
+  function vagaLivre({ banco = false, pos = '' } = {}) {
+    const rotulo = banco ? 'Reserva de luxo' : 'Titular';
+    if (!mercadoAberto()) {
+      return `<div class="c-vaga vazia travada${banco ? ' c-vaga-banco' : ''}" ${pos}>
+        <span class="c-vaga-foto"><span class="c-vaga-mais" aria-hidden="true">–</span></span><span class="c-vaga-nome">Vaga livre</span></div>`;
+    }
+    return `
+      <button class="c-vaga vazia${banco ? ' c-vaga-banco' : ''}" type="button" ${pos} data-ir="mercado" aria-label="${rotulo}: vaga livre, escolher no mercado">
+        <span class="c-vaga-foto"><span class="c-vaga-mais" aria-hidden="true">+</span></span>
+        <span class="c-vaga-nome">${banco ? 'Escolher' : 'Escalar'}</span>
+      </button>`;
+  }
+
+  function renderTime(el) {
+    const p = estado.painel, r = estado.rascunho, m = porId();
+    const aberto = mercadoAberto();
+    const v = validar();
+    const sujo = alterado();
+    const jog = id => m[id] || { id, nome: id, status: 'nulo' };
+    const vagas = r.titulares.map((id, i) => {
+      const pos = `style="--x:${POSICOES[i][0]}%;--y:${POSICOES[i][1]}%"`;
+      return id ? vagaJogador(jog(id), { capitao: r.capitao === id, pos }) : vagaLivre({ pos });
+    }).join('');
+    const vazio = !idsDoRascunho().length;
+    const sub = !p.rodada ? 'Sem fut agendado'
+      : aberto ? `Rodada ${p.rodada.numero} · fecha quando o fut começar · ${fmtDia(p.rodada.data)}`
+        : `Rodada ${p.rodada.numero} · escalação travada`;
+    let aviso = '';
+    if (!p.rodada) {
+      aviso = '<p class="c-aviso c-aviso-fechado">Sem fut agendado — o mercado abre quando os times forem sorteados</p>';
+    } else if (!aberto) {
+      aviso = `<p class="c-aviso c-aviso-fechado">Mercado fechado — acompanhe no Ao vivo
+        ${statusMercado().chave === 'aovivo' ? '<button class="c-link" type="button" data-ir="aovivo">Ver parciais</button>' : ''}</p>`;
+    } else if (vazio) {
+      aviso = `<p class="c-aviso">Monte o seu time: <b>5 titulares</b> e <b>1 reserva de luxo</b>, com ${esc(fmtC(v.patrimonio))} para gastar. Toque no <b>+</b> para ir ao mercado.</p>`;
+    }
+    const saldoNeg = v.saldo < 0;
+    const msg = v.ok ? (sujo ? 'Pronto para salvar' : 'Escalação salva ✓') : v.msg;
+
+    el.innerHTML = `
+      <div class="c-time">
+        <header class="c-time-cab">
+          <h1 class="c-time-nome">${esc(p.meu_time?.nome || 'Meu time')}</h1>
+          ${sujo && aberto ? '<span class="c-nao-salvo">Não salvo</span>' : ''}
+          <p class="c-time-sub">${esc(sub)}</p>
+        </header>
+        ${aviso}
+        <div class="c-campo" role="group" aria-label="Titulares">
+          <div class="c-campo-linhas" aria-hidden="true"><i></i></div>
+          ${vagas}
+        </div>
+        <section class="c-banco" aria-label="Reserva de luxo">
+          <div class="c-banco-info">
+            <span class="c-selo-luxo">★ Reserva de luxo</span>
+            <p>Troca de lugar com o titular que pontuar menos, se fizer mais pontos que ele. Se o capitão não jogar, ela herda a braçadeira.</p>
+          </div>
+          ${r.reserva ? vagaJogador(jog(r.reserva), { banco: true }) : vagaLivre({ banco: true })}
+        </section>
+        ${aberto && !vazio ? '<p class="c-dica">Toque num jogador para torná-lo capitão (pontos x1,5), vender ou ver os números.</p>' : ''}
+      </div>
+      <div class="c-rodape" role="region" aria-label="Orçamento e salvar">
+        <dl class="c-contas">
+          <div><dt>Patrimônio</dt><dd class="num">${esc(fmtC(v.patrimonio))}</dd></div>
+          <div><dt>Custo</dt><dd class="num">${esc(fmtC(v.custo))}</dd></div>
+          <div class="${saldoNeg ? 'neg' : ''}"><dt>Saldo</dt><dd class="num">${esc(fmtC(v.saldo))}</dd></div>
+        </dl>
+        <div class="c-rodape-acao">
+          <p class="c-rodape-msg${v.ok ? ' ok' : ''}" aria-live="polite">${esc(msg)}</p>
+          <button class="c-btn c-btn-primario c-btn-salvar" type="button" data-salvar ${v.ok && !salvando ? '' : 'disabled'}>
+            ${salvando ? 'Salvando…' : 'Salvar escalação'}
+          </button>
+        </div>
+      </div>`;
+  }
+
+  function abrirAcoes(id) {
+    const r = estado.rascunho;
+    const j = porId()[id] || { id, nome: id, status: 'nulo' };
+    const titular = r.titulares.includes(id);
+    const capitao = r.capitao === id;
+    const nulo = j.status !== 'provavel';
+    const aberto = mercadoAberto();
+    const papel = `${titular ? 'Titular' : 'Reserva de luxo'}${capitao ? ' · capitão' : ''}`;
+    abrirModal(`
+      <div class="c-acoes">
+        <header class="c-ficha-cab">
+          ${fotoHtml(j, 'c-foto c-foto-g')}
+          <div class="c-ficha-id">
+            <h2 id="c-modal-titulo">${esc(j.nome)}</h2>
+            <p>${chipTime(j)}<span>${esc(papel)}</span></p>
+          </div>
+          <b class="c-ficha-preco num">${esc(fmtC(j.preco))}</b>
+        </header>
+        ${nulo ? '<p class="c-aviso c-aviso-nulo">✗ Não foi sorteado para este fut: não pontua. Venda e escale outro.</p>' : ''}
+        <div class="c-acoes-botoes">
+          ${aberto && titular && !nulo ? `
+            <button class="c-btn c-btn-cheio c-btn-cap" type="button" data-acao="capitao" ${capitao ? 'disabled' : ''}>
+              <b class="c-cap" aria-hidden="true">C</b>${capitao ? 'Já é o capitão' : 'Tornar capitão · pontos x1,5'}
+            </button>` : ''}
+          ${aberto ? `<button class="c-btn c-btn-cheio c-btn-vender" type="button" data-acao="vender">Vender · volta ${esc(fmtC(j.preco))}</button>` : ''}
+          <button class="c-btn c-btn-cheio" type="button" data-acao="atleta">Ver atleta</button>
+        </div>
+      </div>`);
+    $$('#c-modal-corpo [data-acao]').forEach(b => b.addEventListener('click', () => {
+      const acao = b.dataset.acao;
+      if (acao === 'atleta') return abrirAtleta(id);
+      fecharModal();
+      if (acao === 'capitao') { tornarCapitao(id); toast(`${j.nome} é o capitão`); }
+      if (acao === 'vender') { vender(id); toast(`${j.nome} vendido · ${fmtC(j.preco)} de volta`); }
+    }));
+  }
+
+  // Ficha do atleta com os números do mercado (o modal completo, com histórico e gráfico, é da Task 7)
+  function abrirAtleta(id) {
+    const j = porId()[id] || { id, nome: id, status: 'nulo' };
+    abrirModal(`
+      <div class="c-ficha">
+        <header class="c-ficha-cab">
+          ${fotoHtml(j, 'c-foto c-foto-g')}
+          <div class="c-ficha-id">
+            <h2 id="c-modal-titulo">${esc(j.nome)}</h2>
+            <p>${chipTime(j)}${j.status === 'provavel' ? '<span class="c-status ok">✓ Provável</span>' : '<span class="c-status nulo">✗ Nulo</span>'}</p>
+          </div>
+          <div class="c-ficha-preco">
+            <b class="num">${esc(fmtC(j.preco))}</b>
+            <span class="c-var ${classeVar(j.variacao)}">${esc(fmtVar(j.variacao ?? 0))}</span>
+          </div>
+        </header>
+        ${numerosHtml(j, 'c-nums c-nums-ficha')}
+        <p class="c-nota">${j.jogos ?? 0} ${j.jogos === 1 ? 'jogo' : 'jogos'} na temporada. MPV é o mínimo de pontos para valorizar na próxima rodada.</p>
+      </div>`);
+  }
+
+  async function salvar() {
+    if (salvando || !validar().ok) return;
+    const r = estado.rascunho;
+    salvando = true;
+    mostrar('time');
+    try {
+      await CartolaDados.salvarEscalacao({
+        titulares: r.titulares.filter(Boolean), reserva: r.reserva, capitao: r.capitao, nome: r.nome || null,
+      });
+    } catch (e) {
+      // a mensagem do servidor (regra do salvar_escalacao) vai direto para o cartoleiro
+      console.error(e);
+      salvando = false;
+      toast(e.message || 'Não deu para salvar. Tente de novo.');
+      if (estado.aba === 'time') mostrar('time');
+      return;
+    }
+    limparRascunho();
+    salvando = false;
+    try {
+      await recarregar();
+      toast('Escalação salva ✓');
+    } catch (e) {
+      console.error(e);
+      toast('Escalação salva ✓ · não deu para atualizar a tela, recarregue a página');
+    }
+  }
+
+  $('#c-time').addEventListener('click', e => {
+    const alvo = e.target.closest('[data-jogador], [data-ir], [data-salvar]');
+    if (!alvo) return;
+    if (alvo.dataset.ir) irAba(alvo.dataset.ir);
+    else if (alvo.dataset.jogador) abrirAcoes(alvo.dataset.jogador);
+    else salvar();
+  });
+
+  // ---------- Mercado ----------
+  const filtro = { time: 0, ordem: 'preco' };   // time 0 = todos
+  const ORDENS = {
+    preco: ['Preço', j => j.preco ?? 0],
+    media: ['Média', j => j.media ?? 0],
+    ultimo: ['Último', j => j.ultimo ?? -Infinity],
+    escalados: ['Mais escalados', j => j.escalados_pct ?? 0],
+  };
+
+  function cardMercado(j, aberto) {
+    const noTime = idsDoRascunho().includes(j.id);
+    const pode = podeComprar(j);
+    const acao = !aberto ? '' : `
+      <div class="c-card-acao">
+        <button class="c-btn ${pode.ok ? 'c-btn-primario' : ''} c-btn-comprar" type="button" data-comprar="${esc(j.id)}"
+          ${pode.ok ? '' : 'disabled'} aria-label="${esc(`${pode.rotulo} ${j.nome}${pode.dica ? `, ${pode.dica.toLowerCase()}` : ''}`)}">${esc(pode.rotulo)}</button>
+        ${pode.dica ? `<small class="c-card-dica">${esc(pode.dica)}</small>` : ''}
+      </div>`;
+    return `
+      <li class="c-card${j.status !== 'provavel' ? ' nulo' : ''}${noTime ? ' no-time' : ''}" data-card="${esc(j.id)}">
+        <button class="c-card-foto" type="button" data-atleta="${esc(j.id)}" aria-label="Ver ${esc(j.nome)}">${fotoHtml(j, 'c-foto c-foto-m')}</button>
+        <div class="c-card-id">
+          <p class="c-card-nome"><span>${esc(j.nome)}</span>${statusHtml(j)}</p>
+          <p class="c-card-meta">${chipTime(j)}</p>
+        </div>
+        <div class="c-card-preco">
+          <b class="num">${esc(fmtC(j.preco))}</b>
+          <span class="c-var ${classeVar(j.variacao)}">${esc(fmtVar(j.variacao ?? 0))}</span>
+        </div>
+        ${numerosHtml(j, 'c-nums c-card-nums')}
+        ${acao}
+      </li>`;
+  }
+
+  function renderMercado(el) {
+    const p = estado.painel, r = p.rodada;
+    const aberto = mercadoAberto();
+    if (!r) {
+      el.innerHTML = `
+        <div class="c-embreve">
+          <h1>Mercado</h1>
+          <p>Sem fut agendado. O mercado abre quando os times do próximo fut forem sorteados.</p>
+          <button class="c-btn" type="button" data-ir="inicio">Voltar ao início</button>
+        </div>`;
+      return;
+    }
+    const todos = p.mercado || [];
+    const times = [...new Set(todos.map(j => Number(j.time)).filter(t => t >= 1 && t <= 4))].sort((a, b) => a - b);
+    if (filtro.time && !times.includes(filtro.time)) filtro.time = 0;
+    const chave = ORDENS[filtro.ordem][1];
+    // sorteados primeiro; dentro deles a ordem escolhida (maior primeiro), empate pelo nome
+    const lista = todos
+      .filter(j => !filtro.time || Number(j.time) === filtro.time)
+      .sort((a, b) => (b.status === 'provavel') - (a.status === 'provavel') || chave(b) - chave(a)
+        || (a.nome || '').localeCompare(b.nome || '', 'pt-BR'));
+    const c = contas();
+    const n = idsDoRascunho().length;
+    const chipFiltro = (valor, texto, cls = '') =>
+      `<button class="c-chip ${cls}" type="button" data-filtro-time="${valor}" aria-pressed="${filtro.time === valor}">${texto}</button>`;
+
+    el.innerHTML = `
+      <div class="c-merc">
+        <header class="c-merc-cab">
+          <div>
+            <h1>Mercado</h1>
+            <p class="c-time-sub">Rodada ${esc(r.numero)} · ${esc(String(todos.filter(j => j.status === 'provavel').length))} sorteados</p>
+          </div>
+          <div class="c-merc-saldo${c.saldo < 0 ? ' neg' : ''}">
+            <span>Saldo</span>
+            <b class="num">${esc(fmtC(c.saldo))}</b>
+            <small>${n}/6 no time</small>
+          </div>
+        </header>
+        ${aberto ? '' : `<p class="c-aviso c-aviso-fechado">Mercado fechado — acompanhe no Ao vivo
+          ${statusMercado().chave === 'aovivo' ? '<button class="c-link" type="button" data-ir="aovivo">Ver parciais</button>' : ''}</p>`}
+        <div class="c-filtros">
+          <div class="c-chips" role="group" aria-label="Filtrar por time sorteado">
+            ${chipFiltro(0, 'Todos')}
+            ${times.map(t => chipFiltro(t, esc(nomesTimes()[t - 1] || `Time ${t}`), `pt-cor-${t - 1}`)).join('')}
+          </div>
+          <div class="c-ordem" role="group" aria-label="Ordenar por">
+            <span class="c-ordem-rotulo" title="Ordenar" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M7 4v16M3.5 16.5 7 20l3.5-3.5M17 20V4M13.5 7.5 17 4l3.5 3.5"/></svg></span>
+            ${Object.entries(ORDENS).map(([k, [rot]]) =>
+              `<button class="c-ordem-op" type="button" data-ordem="${k}" aria-pressed="${filtro.ordem === k}">${esc(rot)}</button>`).join('')}
+          </div>
+        </div>
+        ${lista.length ? `<ul class="c-merc-lista">${lista.map(j => cardMercado(j, aberto)).join('')}</ul>`
+          : '<p class="c-vazio">Ninguém sorteado neste time.</p>'}
+      </div>`;
+  }
+
+  $('#c-mercado').addEventListener('click', e => {
+    const alvo = e.target.closest('[data-comprar], [data-atleta], [data-filtro-time], [data-ordem], [data-ir]');
+    if (!alvo) return;
+    const d = alvo.dataset;
+    if (d.ir) return irAba(d.ir);
+    if (d.atleta) return abrirAtleta(d.atleta);
+    if (d.filtroTime !== undefined) filtro.time = Number(d.filtroTime);
+    else if (d.ordem && ORDENS[d.ordem]) filtro.ordem = d.ordem;
+    if (d.comprar) {
+      comprar(d.comprar);   // re-renderiza
+      // o botão foi recriado: devolve o foco ao card para quem navega por teclado
+      $(`#c-mercado [data-card="${CSS.escape(d.comprar)}"] .c-card-foto`)?.focus({ preventScroll: true });
+      return;
+    }
+    mostrar('mercado');
+  });
+
+  // ---------- Abas ainda em construção (Task 7) ----------
   function emBreve(el, titulo, texto) {
     el.innerHTML = `
       <div class="c-embreve">
@@ -246,8 +684,6 @@ window.Cartola = (() => {
       </div>`;
     $('[data-ir]', el).addEventListener('click', () => irAba('inicio'));
   }
-  function renderTime(el) { emBreve(el, 'Meu time', 'O campinho para escalar os 5 titulares, a reserva de luxo e o capitão chega na próxima versão do beta.'); }
-  function renderMercado(el) { emBreve(el, 'Mercado', 'A lista dos sorteados com preço, média e MPV chega na próxima versão do beta.'); }
   function renderAoVivo(el) { emBreve(el, 'Ao vivo', 'As parciais do seu time e dos rivais durante o fut chegam na próxima versão do beta.'); }
   function renderRodada(el) { emBreve(el, 'Rodada', 'A pontuação por scout e o mito da rodada chegam na próxima versão do beta.'); }
   function renderLiga(el) { emBreve(el, 'Liga', 'A classificação por rodada, mês, temporada e patrimônio chega na próxima versão do beta.'); }
@@ -267,13 +703,22 @@ window.Cartola = (() => {
     if (!estado.painel) return;
     const trocou = estado.aba !== nome;
     estado.aba = nome;
+    document.body.dataset.aba = nome;
     $$('.cartola-painel').forEach(s => { s.hidden = s.id !== `c-${nome}`; });
     $$('#c-abas a').forEach(a => {
       if (a.dataset.aba === nome) a.setAttribute('aria-current', 'page');
       else a.removeAttribute('aria-current');
     });
     const el = $(`#c-${nome}`);
-    RENDER[nome](el);
+    try {
+      RENDER[nome](el);
+    } catch (e) {
+      // uma tela quebrada não derruba a página: mostra o estado de erro com "Tentar de novo"
+      console.error(e);
+      $$('.cartola-painel').forEach(s => { s.hidden = true; });
+      erro(e.message);
+      return;
+    }
     if (trocou) {
       el.classList.remove('entrando');
       void el.offsetWidth;   // reinicia a animação de troca de aba
@@ -331,7 +776,7 @@ window.Cartola = (() => {
   // ---------- Carga ----------
   async function recarregar() {
     estado.painel = await CartolaDados.painel();
-    estado.rascunho = rascunhoDoPainel(estado.painel);
+    estado.rascunho = restaurarRascunho(estado.painel);
     renderPlacar();
     if (estado.aba) mostrar(estado.aba);
     return estado.painel;

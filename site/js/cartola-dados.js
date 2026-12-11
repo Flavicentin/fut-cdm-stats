@@ -73,9 +73,11 @@ window.CartolaDados = (() => {
   // ---------- API ----------
   async function sessao() {
     if (FIXTURE) return { email: 'fixture@localhost' };
-    const { data, error } = await sb().auth.getSession();
-    if (error) throw new Error(error.message);
-    const email = data.session?.user?.email;
+    // getUser valida o token no servidor (e renova se der): sessão vencida ou revogada vira "sem sessão" → portão.
+    // Só a falha de rede vira erro, para não mandar para o portão quem só está sem internet.
+    const { data, error } = await sb().auth.getUser();
+    if (error?.name === 'AuthRetryableFetchError') throw new Error(error.message);
+    const email = !error && data.user?.email;
     return email ? { email } : null;
   }
 
